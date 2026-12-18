@@ -23,6 +23,7 @@
 #include <getopt.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
 
@@ -76,6 +77,8 @@ static GHashTable *loggers_so = NULL;
 static GHashTable *plugins = NULL;
 static GHashTable *plugins_so = NULL;
 
+static char *token_auth_store_path = NULL;
+
 
 /* Daemonization */
 static gboolean daemonize = FALSE;
@@ -120,6 +123,9 @@ static struct janus_json_parameter jsep_parameters[] = {
 };
 static struct janus_json_parameter add_token_parameters[] = {
 	{"token", JSON_STRING, JANUS_JSON_PARAM_REQUIRED},
+	{"plugins", JSON_ARRAY, 0}
+};
+static struct janus_json_parameter generate_token_parameters[] = {
 	{"plugins", JSON_ARRAY, 0}
 };
 static struct janus_json_parameter token_parameters[] = {
@@ -2070,6 +2076,144 @@ static json_t *janus_json_list_token_plugins(const char *token_value, const gcha
 	return reply;
 }
 
+static gboolean janus_token_save_store(void) {
+	if(!janus_auth_is_stored_mode() || token_auth_store_path == NULL)
+		return TRUE;
+	json_t *root = json_object();
+	json_t *tokens_json = json_array();
+	json_object_set_new(root, "tokens", tokens_json);
+	GList *tokens = janus_auth_list_tokens();
+	GList *tmp = tokens;
+	while(tmp) {
+		char *token = (char *)tmp->data;
+		if(token != NULL) {
+			json_t *entry = json_object();
+			json_object_set_new(entry, "token", json_string(token));
+			json_t *plugins_list = janus_json_token_plugin_array(token);
+			if(json_array_size(plugins_list) > 0) {
+				json_object_set_new(entry, "allowed_plugins", plugins_list);
+			} else {
+				json_decref(plugins_list);
+			}
+			json_array_append_new(tokens_json, entry);
+			g_free(token);
+			tmp->data = NULL;
+		}
+		tmp = tmp->next;
+	}
+	if(tokens != NULL)
+		g_list_free(tokens);
+	char *tmp_path = g_strdup_printf("%s.tmp", token_auth_store_path);
+	int dump = json_dump_file(root, tmp_path, JSON_INDENT(2));
+	json_decref(root);
+	if(dump != 0) {
+		JANUS_LOG(LOG_ERR, "Error dumping token store file '%s': %s\n", tmp_path, g_strerror(errno));
+		remove(tmp_path);
+		g_free(tmp_path);
+		return FALSE;
+	}
+	if(chmod(tmp_path, S_IRUSR | S_IWUSR) != 0) {
+		JANUS_LOG(LOG_WARN, "Could not set permissions on token store file '%s': %s\n", tmp_path, g_strerror(errno));
+	}
+	if(rename(tmp_path, token_auth_store_path) != 0) {
+		JANUS_LOG(LOG_ERR, "Error moving token store file '%s' to '%s': %s\n",
+			tmp_path, token_auth_store_path, g_strerror(errno));
+		remove(tmp_path);
+		g_free(tmp_path);
+		return FALSE;
+	}
+	g_free(tmp_path);
+	return TRUE;
+}
+
+static void janus_token_allow_all_plugins(const char *token_value) {
+	if(plugins && g_hash_table_size(plugins) > 0) {
+		GHashTableIter iter;
+		gpointer value;
+		g_hash_table_iter_init(&iter, plugins);
+		while (g_hash_table_iter_next(&iter, NULL, &value)) {
+			janus_plugin *plugin_t = value;
+			if(plugin_t == NULL)
+				continue;
+			if(!janus_auth_allow_plugin(token_value, plugin_t)) {
+				JANUS_LOG(LOG_WARN, "Error allowing access to '%s' to token '%s', bad things may happen...\n",
+					plugin_t->get_package(), token_value);
+			}
+		}
+	}
+}
+
+static gboolean janus_token_apply_plugins(const char *token_value, json_t *allowed, gboolean allow, gboolean add, gboolean strict) {
+	if(allowed != NULL && !json_is_array(allowed))
+		return FALSE;
+	if(allowed == NULL || json_array_size(allowed) == 0) {
+		if(add)
+			janus_token_allow_all_plugins(token_value);
+		return TRUE;
+	}
+	size_t i = 0;
+	gboolean ok = TRUE;
+	GList *resolved_plugins = NULL;
+	for(i=0; i<json_array_size(allowed); i++) {
+		json_t *p = json_array_get(allowed, i);
+		if(!p || !json_is_string(p)) {
+			if(add && !strict) {
+				JANUS_LOG(LOG_WARN, "Invalid plugin passed to token request, skipping...\n");
+				continue;
+			}
+			JANUS_LOG(LOG_ERR, "Invalid plugin passed to token request\n");
+			ok = FALSE;
+			break;
+		}
+		const gchar *plugin_text = json_string_value(p);
+		janus_plugin *plugin_t = janus_plugin_find(plugin_text);
+		if(plugin_t == NULL) {
+			if(add && !strict) {
+				JANUS_LOG(LOG_WARN, "No such plugin '%s' passed to token request, skipping...\n", plugin_text);
+				continue;
+			}
+			JANUS_LOG(LOG_ERR, "No such plugin '%s' passed to token request\n", plugin_text);
+			ok = FALSE;
+			break;
+		}
+		if(g_list_find(resolved_plugins, plugin_t) == NULL)
+			resolved_plugins = g_list_append(resolved_plugins, plugin_t);
+	}
+	if(!ok) {
+		if(resolved_plugins != NULL)
+			g_list_free(resolved_plugins);
+		return FALSE;
+	}
+	GList *tmp = resolved_plugins;
+	while(tmp) {
+		janus_plugin *plugin_t = (janus_plugin *)tmp->data;
+		if(!(allow ? janus_auth_allow_plugin(token_value, plugin_t) : janus_auth_disallow_plugin(token_value, plugin_t))) {
+			JANUS_LOG(LOG_WARN, "Error %s access to '%s' for token '%s', bad things may happen...\n",
+				allow ? "allowing" : "disallowing", plugin_t->get_package(), token_value);
+		}
+		tmp = tmp->next;
+	}
+	if(resolved_plugins != NULL)
+		g_list_free(resolved_plugins);
+	return TRUE;
+}
+
+static gboolean janus_token_generate_hex(char *output, size_t output_len) {
+	if(output == NULL || output_len < 65)
+		return FALSE;
+	unsigned char bytes[32];
+	if(RAND_bytes(bytes, sizeof(bytes)) != 1) {
+		JANUS_LOG(LOG_ERR, "Error generating secure random bytes for token\n");
+		return FALSE;
+	}
+	size_t i = 0;
+	for(i=0; i<sizeof(bytes); i++) {
+		g_snprintf(output+(i*2), output_len-(i*2), "%02x", bytes[i]);
+	}
+	output[64] = '\0';
+	return TRUE;
+}
+
 static int janus_request_allow_token(janus_request *request, guint64 session_id, const gchar *transaction_text, gboolean allow, gboolean add) {
 	/* Allow/disallow a valid token valid to access a plugin */
 	int ret = -1;
@@ -2108,67 +2252,16 @@ static int janus_request_allow_token(janus_request *request, guint64 session_id,
 			goto jsondone;
 		}
 	}
-	if(allowed && json_array_size(allowed) > 0) {
-		/* Specify which plugins this token has access to */
-		size_t i = 0;
-		gboolean ok = TRUE;
-		for(i=0; i<json_array_size(allowed); i++) {
-			json_t *p = json_array_get(allowed, i);
-			if(!p || !json_is_string(p)) {
-				/* FIXME Should we fail here? */
-				if(add){
-					JANUS_LOG(LOG_WARN, "Invalid plugin passed to the new token request, skipping...\n");
-					continue;
-				} else {
-					JANUS_LOG(LOG_ERR, "Invalid plugin passed to the new token request...\n");
-					ok = FALSE;
-					break;
-				}
-			}
-			const gchar *plugin_text = json_string_value(p);
-			janus_plugin *plugin_t = janus_plugin_find(plugin_text);
-			if(plugin_t == NULL) {
-				/* FIXME Should we fail here? */
-				if(add) {
-					JANUS_LOG(LOG_WARN, "No such plugin '%s' passed to the new token request, skipping...\n", plugin_text);
-					continue;
-				} else {
-					JANUS_LOG(LOG_ERR, "No such plugin '%s' passed to the new token request...\n", plugin_text);
-					ok = FALSE;
-				}
-				break;
-			}
+	if(!janus_token_apply_plugins(token_value, allowed, allow, add, FALSE)) {
+		ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_INVALID_ELEMENT_TYPE, "Invalid element type (some of the provided plugins are invalid)");
+		goto jsondone;
+	}
+	if(!janus_token_save_store()) {
+		if(add) {
+			janus_auth_remove_token(token_value);
 		}
-		if(!ok) {
-			ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_INVALID_ELEMENT_TYPE, "Invalid element type (some of the provided plugins are invalid)");
-			goto jsondone;
-		}
-		/* Take care of the plugins access limitations */
-		i = 0;
-		for(i=0; i<json_array_size(allowed); i++) {
-			json_t *p = json_array_get(allowed, i);
-			const gchar *plugin_text = json_string_value(p);
-			janus_plugin *plugin_t = janus_plugin_find(plugin_text);
-			if(!(allow ? janus_auth_allow_plugin(token_value, plugin_t) : janus_auth_disallow_plugin(token_value, plugin_t))) {
-				/* FIXME Should we notify individual failures? */
-				JANUS_LOG(LOG_WARN, "Error allowing access to '%s' to the new token, bad things may happen...\n", plugin_text);
-			}
-		}
-	} else {
-		/* No plugin limitation specified, allow all plugins */
-		if(plugins && g_hash_table_size(plugins) > 0) {
-			GHashTableIter iter;
-			gpointer value;
-			g_hash_table_iter_init(&iter, plugins);
-			while (g_hash_table_iter_next(&iter, NULL, &value)) {
-				janus_plugin *plugin_t = value;
-				if(plugin_t == NULL)
-					continue;
-				if(!janus_auth_allow_plugin(token_value, plugin_t)) {
-					JANUS_LOG(LOG_WARN, "Error allowing access to '%s' to the new token, bad things may happen...\n", plugin_t->get_package());
-				}
-			}
-		}
+		ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Error updating token store");
+		goto jsondone;
 	}
 	/* Get the list of plugins this new token can now access */
 	json_t *reply = janus_json_list_token_plugins(token_value, transaction_text);
@@ -2176,6 +2269,205 @@ static int janus_request_allow_token(janus_request *request, guint64 session_id,
 	ret = janus_process_success(request, reply);
 jsondone:
 	return ret;
+}
+
+static int janus_request_generate_token(janus_request *request, guint64 session_id, const gchar *transaction_text) {
+	int ret = -1;
+	int error_code = 0;
+	char error_cause[100];
+	json_t *root = request->message;
+	if(!janus_auth_is_stored_mode()) {
+		ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Stored-Token based authentication disabled");
+		goto jsondone;
+	}
+	JANUS_VALIDATE_JSON_OBJECT(root, generate_token_parameters,
+		error_code, error_cause, FALSE,
+		JANUS_ERROR_MISSING_MANDATORY_ELEMENT, JANUS_ERROR_INVALID_ELEMENT_TYPE);
+	if(error_code != 0) {
+		ret = janus_process_error_string(request, session_id, transaction_text, error_code, error_cause);
+		goto jsondone;
+	}
+	char token_value[65];
+	int attempts = 0;
+	while(attempts < 16) {
+		if(!janus_token_generate_hex(token_value, sizeof(token_value))) {
+			ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Error generating token");
+			goto jsondone;
+		}
+		if(!janus_auth_check_token(token_value))
+			break;
+		attempts++;
+	}
+	if(attempts == 16) {
+		ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Could not generate a unique token");
+		goto jsondone;
+	}
+	if(!janus_auth_add_token(token_value)) {
+		ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Error adding generated token");
+		goto jsondone;
+	}
+	json_t *allowed = json_object_get(root, "plugins");
+	if(!janus_token_apply_plugins(token_value, allowed, TRUE, TRUE, TRUE)) {
+		janus_auth_remove_token(token_value);
+		ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_INVALID_ELEMENT_TYPE, "Invalid element type (some of the provided plugins are invalid)");
+		goto jsondone;
+	}
+	if(!janus_token_save_store()) {
+		janus_auth_remove_token(token_value);
+		ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Error updating token store");
+		goto jsondone;
+	}
+	json_t *reply = janus_create_message("success", 0, transaction_text);
+	json_t *data = json_object();
+	json_object_set_new(data, "token", json_string(token_value));
+	json_object_set_new(data, "allowed_plugins", janus_json_token_plugin_array(token_value));
+	json_object_set_new(reply, "data", data);
+	ret = janus_process_success(request, reply);
+jsondone:
+	return ret;
+}
+
+static int janus_token_load_static_entry(const char *entry) {
+	if(entry == NULL)
+		return 0;
+	char *copy = g_strdup(entry);
+	g_strstrip(copy);
+	if(copy[0] == '\0') {
+		g_free(copy);
+		return 0;
+	}
+	char *plugins = strchr(copy, '@');
+	if(plugins != NULL) {
+		*plugins = '\0';
+		plugins++;
+	}
+	g_strstrip(copy);
+	if(copy[0] == '\0') {
+		JANUS_LOG(LOG_ERR, "Invalid empty token in token_auth_static_tokens entry\n");
+		g_free(copy);
+		return -1;
+	}
+	if(!janus_auth_add_token(copy)) {
+		JANUS_LOG(LOG_ERR, "Error adding static token from configuration\n");
+		g_free(copy);
+		return -1;
+	}
+	if(plugins == NULL || plugins[0] == '\0') {
+		janus_token_allow_all_plugins(copy);
+		g_free(copy);
+		return 0;
+	}
+	json_t *allowed = json_array();
+	gchar **split = g_strsplit(plugins, "|", -1);
+	gchar *index = split[0];
+	if(index != NULL) {
+		int i = 0;
+		while(index != NULL) {
+			g_strstrip(index);
+			if(strlen(index) > 0) {
+				json_array_append_new(allowed, json_string(index));
+			}
+			i++;
+			index = split[i];
+		}
+	}
+	g_strfreev(split);
+	if(!janus_token_apply_plugins(copy, allowed, TRUE, TRUE, TRUE)) {
+		json_decref(allowed);
+		janus_auth_remove_token(copy);
+		g_free(copy);
+		return -1;
+	}
+	json_decref(allowed);
+	g_free(copy);
+	return 0;
+}
+
+static int janus_token_load_static_from_config(janus_config_category *config_general) {
+	janus_config_item *item = janus_config_get(config, config_general, janus_config_type_item, "token_auth_static_tokens");
+	if(item && item->value) {
+		gchar **list = g_strsplit_set(item->value, ";,", -1);
+		gchar *index = list[0];
+		if(index != NULL) {
+			int i = 0;
+			while(index != NULL) {
+				if(janus_token_load_static_entry(index) < 0) {
+					g_strfreev(list);
+					return -1;
+				}
+				i++;
+				index = list[i];
+			}
+		}
+		g_strfreev(list);
+	}
+	janus_config_array *array = janus_config_get(config, config_general, janus_config_type_array, "token_auth_static_tokens");
+	if(array != NULL) {
+		GList *items = janus_config_get_items(config, array);
+		GList *tmp = items;
+		while(tmp) {
+			janus_config_item *entry = tmp->data;
+			if(entry != NULL && entry->value != NULL && janus_token_load_static_entry(entry->value) < 0) {
+				g_list_free(items);
+				return -1;
+			}
+			tmp = tmp->next;
+		}
+		if(items != NULL)
+			g_list_free(items);
+	}
+	return 0;
+}
+
+static int janus_token_load_store_from_file(void) {
+	if(token_auth_store_path == NULL)
+		return 0;
+	if(access(token_auth_store_path, F_OK) != 0) {
+		if(errno == ENOENT) {
+			JANUS_LOG(LOG_INFO, "Token store '%s' does not exist yet, starting with in-memory/static tokens only\n", token_auth_store_path);
+			return 0;
+		}
+		JANUS_LOG(LOG_ERR, "Error checking token store '%s': %s\n", token_auth_store_path, g_strerror(errno));
+		return -1;
+	}
+	json_error_t error;
+	json_t *root = json_load_file(token_auth_store_path, 0, &error);
+	if(root == NULL) {
+		JANUS_LOG(LOG_ERR, "Error parsing token store '%s' (line %d, column %d): %s\n",
+			token_auth_store_path, error.line, error.column, error.text);
+		return -1;
+	}
+	json_t *tokens_json = json_object_get(root, "tokens");
+	if(tokens_json == NULL || !json_is_array(tokens_json)) {
+		JANUS_LOG(LOG_ERR, "Invalid token store '%s': missing/invalid 'tokens' array\n", token_auth_store_path);
+		json_decref(root);
+		return -1;
+	}
+	size_t i = 0;
+	for(i=0; i<json_array_size(tokens_json); i++) {
+		json_t *entry = json_array_get(tokens_json, i);
+		if(entry == NULL || !json_is_object(entry)) {
+			JANUS_LOG(LOG_WARN, "Skipping invalid token store entry at index %zu\n", i);
+			continue;
+		}
+		json_t *token = json_object_get(entry, "token");
+		if(token == NULL || !json_is_string(token)) {
+			JANUS_LOG(LOG_WARN, "Skipping token store entry %zu with missing/invalid token\n", i);
+			continue;
+		}
+		const char *token_value = json_string_value(token);
+		if(!janus_auth_add_token(token_value)) {
+			JANUS_LOG(LOG_WARN, "Could not add token '%s' from token store\n", token_value);
+			continue;
+		}
+		json_t *allowed = json_object_get(entry, "allowed_plugins");
+		if(!janus_token_apply_plugins(token_value, allowed, TRUE, TRUE, FALSE)) {
+			JANUS_LOG(LOG_WARN, "Could not fully restore plugin permissions for token '%s'\n", token_value);
+			janus_auth_remove_token(token_value);
+		}
+	}
+	json_decref(root);
+	return 0;
 }
 
 /* Admin/monitor WebServer requests handler */
@@ -2686,6 +2978,10 @@ int janus_process_incoming_admin_request(janus_request *request) {
 			/* Add a token valid for authentication */
 			ret = janus_request_allow_token(request, session_id, transaction_text, TRUE, TRUE);
 			goto jsondone;
+		} else if(!strcasecmp(message_text, "generate_token")) {
+			/* Generate and add a token valid for authentication */
+			ret = janus_request_generate_token(request, session_id, transaction_text);
+			goto jsondone;
 		} else if(!strcasecmp(message_text, "list_tokens")) {
 			/* List all the valid tokens */
 			if(!janus_auth_is_stored_mode()) {
@@ -2748,6 +3044,10 @@ int janus_process_incoming_admin_request(janus_request *request) {
 			const char *token_value = json_string_value(token);
 			if(!janus_auth_remove_token(token_value)) {
 				ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Error removing token");
+				goto jsondone;
+			}
+			if(!janus_token_save_store()) {
+				ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Error updating token store");
 				goto jsondone;
 			}
 			/* Prepare JSON reply */
@@ -5162,6 +5462,16 @@ gint main(int argc, char *argv[]) {
 		janus_options_destroy();
 		exit(1);
 	}
+	item = janus_config_get(config, config_general, janus_config_type_item, "token_auth_file");
+	if(item && item->value) {
+		g_free(token_auth_store_path);
+		token_auth_store_path = g_strdup(item->value);
+	}
+	if(token_auth_store_path != NULL && !janus_auth_is_stored_mode()) {
+		JANUS_LOG(LOG_WARN, "Ignoring token_auth_file because stored-token authentication is not enabled\n");
+		g_free(token_auth_store_path);
+		token_auth_store_path = NULL;
+	}
 
 	/* Check if opaque IDs should be sent back in the Janus API too */
 	item = janus_config_get(config, config_general, janus_config_type_item, "opaqueid_in_api");
@@ -5923,6 +6233,20 @@ gint main(int argc, char *argv[]) {
 	if(disabled_plugins != NULL)
 		g_strfreev(disabled_plugins);
 	disabled_plugins = NULL;
+	if(janus_auth_is_stored_mode()) {
+		if(janus_token_load_store_from_file() < 0) {
+			janus_options_destroy();
+			exit(1);
+		}
+		if(janus_token_load_static_from_config(config_general) < 0) {
+			janus_options_destroy();
+			exit(1);
+		}
+		if(token_auth_store_path != NULL && !janus_token_save_store()) {
+			janus_options_destroy();
+			exit(1);
+		}
+	}
 
 	/* Load transports */
 	gboolean janus_api_enabled = FALSE, admin_api_enabled = FALSE;
@@ -6140,6 +6464,8 @@ gint main(int argc, char *argv[]) {
 #endif
 	janus_rtp_forwarders_deinit();
 	janus_auth_deinit();
+	g_free(token_auth_store_path);
+	token_auth_store_path = NULL;
 
 	JANUS_LOG(LOG_INFO, "Closing plugins:\n");
 	if(plugins != NULL && g_hash_table_size(plugins) > 0) {

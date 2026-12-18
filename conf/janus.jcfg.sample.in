@@ -69,6 +69,17 @@ general: {
 									# through messages sent there.
 	#token_auth_hash = "sha1"		# Hash function used for signed-token authentication.
 									# Defaults to sha1. Supported values: sha1, sha256.
+	#token_auth_file = "/path/to/tokens.json"
+									# Optional file where Janus persists stored tokens
+									# (including plugin permissions) across restarts.
+									# Only used in stored-token mode (token_auth=true
+									# without token_auth_secret).
+	#token_auth_static_tokens = [	# Optional static tokens loaded at startup, only in
+	#	"tokenA",					# stored-token mode. You can optionally scope each
+	#	"tokenB@janus.plugin.videoroom|janus.plugin.streaming"
+	#]								# token to plugins using token@plugin1|plugin2.
+									# Legacy .cfg users can also provide a single
+									# string list: "tokenA;tokenB@plugin1|plugin2".
 	admin_secret = "janusoverlord"	# String that all Janus requests must contain
 									# to be accepted/authorized by the admin/monitor.
 									# only needed if you enabled the admin API

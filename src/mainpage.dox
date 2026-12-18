@@ -2023,11 +2023,16 @@ var websocket = new WebSocket('ws://1.2.3.4:8188', 'janus-protocol');
  * dynamically using the \ref admin, which means you will need to enable
  * it if you want to use tokens, or otherwise all requests will fail
  * (Janus will never have a valid token, so all requests will be rejected).
+ * If needed, you can also persist stored tokens across restarts with
+ * the \c token_auth_file configuration setting, and/or preload startup
+ * tokens with \c token_auth_static_tokens.
  *
  * You add tokens using the \c add_token admin request, while you
  * remove them using \c remove_token. You can also limit the scope of tokens
  * to specific plugins, by passing a list of plugins to \c add_token or
  * modifying the token properties via \c allow_token and \c disallow_token.
+ * You can also ask Janus to generate a random opaque token for you via
+ * \c generate_token.
  * By default (\c add_token without any plugin specified) Janus assumes
  * a new token is allowed to access all plugins. A list of all the
  * existing tokens can be retrieved with a \c list_tokens request.
@@ -2115,6 +2120,20 @@ var websocket = new WebSocket('ws://1.2.3.4:8188', 'janus-protocol');
 {
 	"janus" : "remove_token",
 	"token": "a1b2c3d4",
+	"transaction" : "sBJNyUhH6Vc6",
+	"admin_secret": "adminpassword"
+}
+\endverbatim
+ *
+ * If you prefer Janus to generate a random token (64 hexadecimal chars)
+ * itself, use \c generate_token instead:
+ *
+\verbatim
+{
+	"janus" : "generate_token",
+	"plugins": [
+		"janus.plugin.streaming"
+	],
 	"transaction" : "sBJNyUhH6Vc6",
 	"admin_secret": "adminpassword"
 }
@@ -2370,6 +2389,7 @@ const token = getJanusToken('janus', ['janus.plugin.videoroom']);
  *
  * \subsection adminreqk Token-related requests
  * - \c add_token: add a valid token (only available if you enabled the \ref token);
+ * - \c generate_token: generate and add a random valid token (only available if you enabled the \ref token);
  * - \c allow_token: give a token access to a plugin (only available if you enabled the \ref token);
  * - \c disallow_token: remove a token access from a plugin (only available if you enabled the \ref token);
  * - \c list_tokens: list the existing tokens (only available if you enabled the \ref token);
